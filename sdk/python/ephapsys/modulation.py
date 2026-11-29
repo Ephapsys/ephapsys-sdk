@@ -457,6 +457,47 @@ class ModulatorClient:
         return resp.json()
 
 
+    def report_heartbeat(
+        self,
+        job_id: str,
+        step: Optional[int] = None,
+        phase: Optional[str] = None,
+    ) -> Dict:
+        """
+        Send a liveness heartbeat to the AOC backend.
+
+        Call this periodically during training (e.g. after each step, or on a
+        timer) so the platform knows the trainer is still alive.  The backend
+        records the receipt timestamp; if no heartbeat arrives within the
+        configured timeout window the watchdog marks the job failed.
+
+        Args:
+            job_id: The modulation job ID (required for routing).
+            step: Current training step index (optional; required by issue #204
+                  specification — "reports progress on a heartbeat").
+            phase: Current trainer phase, e.g. "training", "evaluating",
+                   "saving_checkpoint" (optional; helps interpret progress).
+
+        Returns:
+            Backend response dict, or {} on network/HTTP failure.
+            Failures are logged but do not raise so the training loop continues.
+        """
+        url = f"{self.base_url}/modulation/heartbeat"
+        body: Dict[str, Any] = {"job_id": job_id}
+        if step is not None:
+            body["step"] = int(step)
+        if phase is not None:
+            body["phase"] = str(phase)
+        try:
+            resp = requests.post(url, headers=self._auth(), json=body, timeout=10)
+            if not resp.ok:
+                print(f"[WARN] report_heartbeat failed: {resp.status_code} {resp.text[:200]}")
+                return {}
+            return resp.json()
+        except Exception as exc:
+            print(f"[WARN] report_heartbeat error: {exc}")
+            return {}
+
     def report_metrics(self, job_id: str, metrics: Iterable[Dict], model_id: Optional[str] = None) -> Dict:
         url = f"{self.base_url}/modulation/metrics"
         payload_metrics = list(metrics)
