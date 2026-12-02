@@ -2248,7 +2248,9 @@ class TrustedAgent:
         last_exc: Optional[Exception] = None
         for attempt in range(1, retries + 1):
             started = time.time()
-            tmp = dst.with_suffix(dst.suffix + ".part")
+            # A temp name per download: two downloads of the same file (two TrustedAgents of one instance,
+            # or two threads) used to share `<file>.part`, and one's rename then failed with ENOENT.
+            tmp = dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.part")
             downloaded = 0
             try:
                 req = urllib.request.Request(src, headers={"User-Agent": "ephapsys-sdk/1.0"})
