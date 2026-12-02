@@ -3289,6 +3289,44 @@ class TrustedAgent:
                 return node
         return model
 
+    # Minimum fraction of the model's (non-ECM) parameters that must be restored
+    # from the checkpoint. Below this the model would run on mostly random weights.
+    _MIN_STATE_DICT_COVERAGE = 0.5
+
+    @staticmethod
+    def _check_state_dict_coverage(
+        model: Any, missing_keys: List[str], unexpected_keys: List[str], source: str
+    ) -> None:
+        """Fail if load_state_dict(strict=False) restored too few of the model's weights.
+
+        ECM parameters (lambda_ecm) are installed before loading and may legitimately be
+        absent from the checkpoint, so they are not counted. Tied parameters appear once
+        in named_parameters(), so a checkpoint that omits the tied copy is not penalised.
+        """
+        def _is_ecm(name: str) -> bool:
+            return name.rsplit(".", 1)[-1] == "lambda_ecm"
+
+        expected = {name for name, _ in model.named_parameters() if not _is_ecm(name)}
+        missing = {name for name in missing_keys if name in expected}
+        loaded = len(expected) - len(missing)
+        if expected:
+            coverage = loaded / len(expected)
+            if loaded == 0 or coverage < TrustedAgent._MIN_STATE_DICT_COVERAGE:
+                raise RuntimeError(
+                    f"[SDK][Language] Weights under {source} do not match the model: only "
+                    f"{loaded}/{len(expected)} parameters loaded ({len(unexpected_keys)} unexpected "
+                    f"checkpoint keys, e.g. {list(unexpected_keys)[:3]}; missing e.g. {sorted(missing)[:3]}). "
+                    "Refusing to run with randomly initialised weights."
+                )
+        if missing:
+            logger.warning(
+                "[SDK][Language] Partial weight load from %s: %d/%d parameters loaded, %d missing, %d unexpected",
+                source, loaded, len(expected), len(missing), len(unexpected_keys),
+            )
+            logger.debug("[SDK][Language] Missing keys after load: %s", sorted(missing))
+        elif unexpected_keys:
+            logger.debug("[SDK][Language] Unexpected keys after load: %s", unexpected_keys)
+
     def _load_model_state_dict(self, model_dir: str) -> Optional[Dict[str, Any]]:
         path = pathlib.Path(model_dir)
         try:
@@ -3316,9 +3354,17 @@ class TrustedAgent:
 
         single_safe = path / "model.safetensors"
         if single_safe.exists():
+            # model.safetensors is the canonical weight file. If it is present but
+            # unreadable (corrupt or truncated download), do not fall back to other
+            # weight files in the folder: they may be a different checkpoint (e.g. the
+            # base model a modulated model was derived from).
             state = _load_safetensors(single_safe)
-            if state:
-                return state
+            if not state:
+                raise RuntimeError(
+                    f"[SDK][Language] {single_safe} exists but could not be loaded; "
+                    "refusing to fall back to other weight files (corrupt or truncated download?)"
+                )
+            return state
 
         index_path = path / "model.safetensors.index.json"
         if index_path.exists():
@@ -3756,10 +3802,7 @@ class TrustedAgent:
                 # Install ECM hooks/parameters before weights are loaded so state_dict restores λ without warnings
                 self._apply_ecm_if_available(model, runtime, install_only=True)
                 missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
-                if missing_keys:
-                    logger.debug("[SDK][Language] Missing keys after load: %s", missing_keys)
-                if unexpected_keys:
-                    logger.debug("[SDK][Language] Unexpected keys after load: %s", unexpected_keys)
+                self._check_state_dict_coverage(model, missing_keys, unexpected_keys, model_path)
                 model = self._normalize_model_dtype(model)
             else:
                 if state_dict and not can_init_from_config:
