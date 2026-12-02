@@ -2778,6 +2778,50 @@ class TrustedAgent:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    @staticmethod
+    def _listed_ecm(arts: Dict[str, Any]) -> Optional[str]:
+        """The manifest key of an ECM listed among a model's plain artifacts (key "ecm", or a file named
+        *ecm.pt), or None. ecm.json (settings record) is not an ECM tensor."""
+        for name, meta in (arts or {}).items():
+            fname = str((meta or {}).get("file_name") or name) if isinstance(meta, dict) else str(name)
+            if name == "ecm" or fname.endswith("ecm.pt"):
+                return name
+        return None
+
+    def _software_anchor_mode(self) -> bool:
+        """True only when the platform reports this instance as personalized without a hardware anchor
+        (anchor "none", mode "insecure"). Any error counts as secure."""
+        cached = getattr(self, "_insecure_mode_cache", None)
+        if cached is not None:
+            return cached
+        try:
+            anchor, mode = self.get_anchor_mode()
+            insecure = anchor == "none" and mode == "insecure"
+        except Exception as exc:
+            logger.warning("[SDK][ECM] Anchor mode unknown (%s); a listed ECM is not used", exc)
+            insecure = False
+        self._insecure_mode_cache = insecure
+        return insecure
+
+    def _use_listed_ecm(self, mid: str, kind: str, name: str, meta: Dict[str, Any],
+                        local_paths: Dict[str, Any], strict_sie: bool) -> None:
+        """Apply a listed (plaintext) ECM on a software-anchor device; ignore it everywhere else."""
+        if strict_sie or not self._software_anchor_mode():
+            logger.warning("[SDK][ECM] A plaintext ECM is listed for %s (%s) on a secure instance; ignored", kind, mid)
+            return
+        path = local_paths.get(name)
+        expected = str((meta or {}).get("sha256") or "").lower().removeprefix("sha256:")
+        if not expected:
+            raise RuntimeError(f"Listed ECM for model {mid} ({kind}) has no digest; refusing to apply it")
+        if not path or not os.path.exists(path):
+            raise RuntimeError(f"Listed ECM for model {mid} ({kind}) was not downloaded")
+        got = sha256_file(str(path)).lower()
+        if got != expected:
+            raise RuntimeError(f"Listed ECM digest mismatch for model {mid} ({kind}): got {got}, expected {expected}")
+        local_paths["ecm_path"] = str(path)
+        logger.warning("[SDK][ECM] Software anchor: applying the listed plaintext ECM for %s (%s); test devices only",
+                       kind, mid)
+
     def _adapt_state_path(self, kind: str) -> pathlib.Path:
         return self._adapt_state_dir() / f"{kind}.json"
 
@@ -2862,6 +2906,14 @@ class TrustedAgent:
                     raise RuntimeError(
                         f"ECM download failed for model {mid} ({kind}) from {ecm_url}: {e}"
                     ) from e
+
+            # A software-anchor (insecure) device has no SIE enrollment: the platform lists the ECM like the
+            # other files instead (staging SIM-AP- test devices only; production never does). Apply it only
+            # when the platform reports this instance as insecure and the file matches the manifest digest.
+            if "ecm_bytes" not in local_paths and "ecm_path" not in local_paths:
+                listed = self._listed_ecm(arts)
+                if listed is not None:
+                    self._use_listed_ecm(mid, kind, listed, arts[listed], local_paths, strict_sie)
 
             # ✅ register model runtime
             local_paths["model_path"] = str(model_dir)
