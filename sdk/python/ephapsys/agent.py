@@ -3821,7 +3821,15 @@ class TrustedAgent:
                         model_path,
                     )
                 with self._suppress_transformers_warnings():
-                    model = model_cls.from_pretrained(model_path, config=cfg)
+                    model, loading_info = model_cls.from_pretrained(
+                        model_path, config=cfg, output_loading_info=True
+                    )
+                self._check_state_dict_coverage(
+                    model,
+                    (loading_info or {}).get("missing_keys") or [],
+                    (loading_info or {}).get("unexpected_keys") or [],
+                    model_path,
+                )
                 model = self._normalize_model_dtype(model)
 
             self._apply_ecm_if_available(model, runtime)

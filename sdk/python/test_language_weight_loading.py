@@ -50,14 +50,41 @@ def test_matching_state_dict_loads(tmp_path):
         assert torch.equal(loaded[name].float(), value.float()), name
 
 
-def test_mismatched_key_names_raise(tmp_path):
+def _rename_checkpoint_keys(model_dir):
     from safetensors.torch import load_file, save_file
 
-    _save_tiny_model(tmp_path)
-    weights = tmp_path / "model.safetensors"
+    weights = model_dir / "model.safetensors"
     # e.g. a multimodal base checkpoint loaded into a text-only model: same tensors, other prefix
     renamed = {f"model.language_model.{k}": v.contiguous() for k, v in load_file(str(weights)).items()}
-    save_file(renamed, str(weights))
+    save_file(renamed, str(weights), metadata={"format": "pt"})
+
+
+def test_mismatched_key_names_raise(tmp_path):
+    _save_tiny_model(tmp_path)
+    _rename_checkpoint_keys(tmp_path)
+    with pytest.raises(RuntimeError, match="do not match the model"):
+        _load(tmp_path)
+
+
+def _force_from_pretrained_path(monkeypatch):
+    # No state dict -> the loader takes the model_cls.from_pretrained branch, the same
+    # call used for configs that cannot go through from_config (e.g. Qwen 3.5).
+    monkeypatch.setattr(agent_mod.TrustedAgent, "_load_model_state_dict", lambda self, d: None)
+
+
+def test_from_pretrained_path_matching_loads(tmp_path, monkeypatch):
+    reference = _save_tiny_model(tmp_path)
+    _force_from_pretrained_path(monkeypatch)
+    _, _, model, _, _ = _load(tmp_path)
+    loaded = model.state_dict()
+    for name, value in reference.state_dict().items():
+        assert torch.equal(loaded[name].float(), value.float()), name
+
+
+def test_from_pretrained_path_mismatched_key_names_raise(tmp_path, monkeypatch):
+    _save_tiny_model(tmp_path)
+    _rename_checkpoint_keys(tmp_path)
+    _force_from_pretrained_path(monkeypatch)
     with pytest.raises(RuntimeError, match="do not match the model"):
         _load(tmp_path)
 
