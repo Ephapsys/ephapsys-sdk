@@ -106,7 +106,81 @@ def test_ecm_parameters_are_not_counted():
     model[0].register_parameter("lambda_ecm", torch.nn.Parameter(torch.zeros(2, 2)))
     # Only lambda_ecm missing: fully covered, no error.
     agent_mod.TrustedAgent._check_state_dict_coverage(model, ["0.lambda_ecm"], [], "x")
-    with pytest.raises(RuntimeError, match="0/2 parameters loaded"):
+    with pytest.raises(RuntimeError, match="0/6 parameter values loaded"):
         agent_mod.TrustedAgent._check_state_dict_coverage(
             model, ["0.weight", "0.bias", "0.lambda_ecm"], ["other.weight"], "x"
         )
+
+
+def test_coverage_is_weighted_by_parameter_size():
+    # Four small tensors loaded, one large matrix missing: 4/5 tensors but 4/16388 values.
+    model = torch.nn.Module()
+    model.big = torch.nn.Parameter(torch.zeros(128, 128))
+    for i in range(4):
+        model.register_parameter(f"small{i}", torch.nn.Parameter(torch.zeros(1)))
+    with pytest.raises(RuntimeError, match="4/16388 parameter values loaded"):
+        agent_mod.TrustedAgent._check_state_dict_coverage(model, ["big"], [], "x")
+    # Missing only the small tensors is a partial load (warning), not an error.
+    agent_mod.TrustedAgent._check_state_dict_coverage(model, ["small0", "small1"], [], "x")
+
+
+def test_tied_parameter_loaded_under_either_name_counts_once():
+    model = torch.nn.Module()
+    model.embed = torch.nn.Parameter(torch.zeros(10, 4))
+    model.head = model.embed  # tied
+    model.bias = torch.nn.Parameter(torch.zeros(4))
+    agent_mod.TrustedAgent._check_state_dict_coverage(model, ["embed"], [], "x")
+    with pytest.raises(RuntimeError, match="4/44 parameter values loaded"):
+        agent_mod.TrustedAgent._check_state_dict_coverage(model, ["embed", "head"], [], "x")
+
+
+def _sharded_dir_with_unrelated_weights(tmp_path):
+    """A sharded checkpoint (no model.safetensors) plus an unrelated valid weight file."""
+    import json
+    import shutil
+
+    _save_tiny_model(tmp_path)
+    weights = tmp_path / "model.safetensors"
+    shard = tmp_path / "model-00001-of-00001.safetensors"
+    shutil.copy(weights, tmp_path / "aaa-other-checkpoint.safetensors")
+    weights.rename(shard)
+    from safetensors.torch import load_file
+
+    index = {"metadata": {}, "weight_map": {k: shard.name for k in load_file(str(shard))}}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    return shard
+
+
+def test_valid_sharded_index_loads(tmp_path):
+    shard = _sharded_dir_with_unrelated_weights(tmp_path)
+    from safetensors.torch import load_file
+
+    state = _make_agent()._load_model_state_dict(str(tmp_path))
+    assert set(state) == set(load_file(str(shard)))
+
+
+@pytest.mark.parametrize("breakage", ["unreadable_index", "missing_shard", "corrupt_shard"])
+def test_broken_sharded_index_does_not_fall_back(tmp_path, breakage):
+    shard = _sharded_dir_with_unrelated_weights(tmp_path)
+    if breakage == "unreadable_index":
+        (tmp_path / "model.safetensors.index.json").write_text("{not json")
+    elif breakage == "missing_shard":
+        shard.unlink()
+    else:
+        shard.write_bytes(shard.read_bytes()[:64])
+    with pytest.raises(RuntimeError, match="model.safetensors.index.json"):
+        _make_agent()._load_model_state_dict(str(tmp_path))
+
+
+def test_model_safetensors_preferred_over_index(tmp_path):
+    # Staging layout: modulated model.safetensors plus the base checkpoint's index and shard.
+    import json
+    from safetensors.torch import load_file, save_file
+
+    _save_tiny_model(tmp_path)
+    base = {"model.language_model.x": torch.zeros(2)}
+    save_file(base, str(tmp_path / "base-00001-of-00001.safetensors"))
+    index = {"weight_map": {"model.language_model.x": "base-00001-of-00001.safetensors"}}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    state = _make_agent()._load_model_state_dict(str(tmp_path))
+    assert set(state) == set(load_file(str(tmp_path / "model.safetensors")))
