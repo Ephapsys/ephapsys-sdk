@@ -165,7 +165,7 @@ for step in range(steps):
     mod.set_heartbeat_progress(step=step + 1)    # no network call
 ```
 
-Set `EPHAPSYS_HEARTBEAT_INTERVAL_SECONDS` to change the interval (0 turns it off). `mod.heartbeat_rejected` holds the platform's reason if it has already closed the job.
+`finalize_and_certify()` ends the heartbeat when it returns or raises. If you drive a job yourself, use `with mod.heartbeat(job_id): ...` so the heartbeat also stops on errors and interrupts. Set `EPHAPSYS_HEARTBEAT_INTERVAL_SECONDS` to change the interval (0 turns it off). `mod.heartbeat_rejected` holds the platform's reason if the job is gone or already closed.
 
 ---
 

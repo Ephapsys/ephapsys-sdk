@@ -154,7 +154,7 @@ def test_thread_stops_when_backend_rejects(client, monkeypatch, capsys):
         time.sleep(0.01)
     assert not client.heartbeat_active
     assert "heartbeat_timeout" in client.heartbeat_rejected
-    assert "marked modulation job job-1 as failed" in capsys.readouterr().out
+    assert "rejected heartbeat for modulation job job-1" in capsys.readouterr().out
     assert len(server.calls) == 1
 
 
@@ -197,3 +197,107 @@ def test_wait_for_job_id_starts_heartbeat(client, monkeypatch):
     assert client.heartbeat_active
     assert server.wait_for(1)
     assert server.calls[0]["json"]["job_id"] == "job-7"
+
+
+# ---------------------------------------------------------------- lifecycle cleanup and fencing
+
+def test_thread_stops_when_job_is_gone(client, monkeypatch):
+    server = _Server([_Resp(404, {"detail": "job job-1 not found"})])
+    _patch(monkeypatch, server)
+    client.start_heartbeat("job-1", interval=5)
+    deadline = time.time() + 5
+    while client.heartbeat_active and time.time() < deadline:
+        time.sleep(0.01)
+    assert not client.heartbeat_active
+    assert client.heartbeat_rejected == "job job-1 not found"
+    assert len(server.calls) == 1
+
+
+def _finalize_args(job_id):
+    return dict(run_dir="/tmp/x", model=None, processor=None, metrics={}, variant="additive",
+                job_id=job_id, model_template_id="tpl")
+
+
+@pytest.mark.parametrize("outcome", ["ok", "error", "interrupt"])
+def test_finalize_and_certify_always_ends_the_heartbeat(client, monkeypatch, outcome):
+    _patch(monkeypatch, _Server())
+
+    def fake_impl(*args, **kwargs):
+        assert client.heartbeat_active  # still beating during upload/finish
+        if outcome == "error":
+            raise RuntimeError("upload failed")
+        if outcome == "interrupt":
+            raise KeyboardInterrupt
+        return {"ok": True}
+
+    monkeypatch.setattr(client, "_finalize_and_certify", fake_impl)
+    client.start_heartbeat("job-1", interval=60)
+    if outcome == "ok":
+        assert client.finalize_and_certify(**_finalize_args("job-1")) == {"ok": True}
+    else:
+        with pytest.raises(RuntimeError if outcome == "error" else KeyboardInterrupt):
+            client.finalize_and_certify(**_finalize_args("job-1"))
+    assert not client.heartbeat_active
+
+
+@pytest.mark.parametrize("exc", [None, ValueError, KeyboardInterrupt, SystemExit])
+def test_heartbeat_context_manager_stops_on_any_exit(client, monkeypatch, exc):
+    _patch(monkeypatch, _Server())
+    if exc is None:
+        with client.heartbeat("job-1", interval=60):
+            assert client.heartbeat_active
+    else:
+        with pytest.raises(exc):
+            with client.heartbeat("job-1", interval=60):
+                assert client.heartbeat_active
+                raise exc()
+    assert not client.heartbeat_active
+
+
+def test_cleanup_for_an_old_job_does_not_stop_a_newer_heartbeat(client, monkeypatch):
+    _patch(monkeypatch, _Server())
+    client.start_heartbeat("job-2", interval=60)
+    client.stop_heartbeat("job-1")
+    monkeypatch.setattr(client, "_finalize_and_certify", lambda *a, **k: None)
+    client.finalize_and_certify(**_finalize_args("job-1"))
+    assert client.heartbeat_active and client._hb_job_id == "job-2"
+
+
+def test_old_thread_never_reports_for_a_later_job(client, monkeypatch):
+    """A thread blocked in a request when the job switches must not act on its response or beat again."""
+    release = threading.Event()
+    calls = []
+
+    def slow_post(url, headers=None, json=None, timeout=None):
+        calls.append(dict(json))
+        if json["job_id"] == "job-1":
+            release.wait(5)
+            return _Resp(409, {"detail": "job job-1 is failed (heartbeat_timeout)"})
+        return _Resp()
+
+    monkeypatch.setattr(modulation.requests, "post", slow_post)
+    client.start_heartbeat("job-1", interval=5)
+    deadline = time.time() + 5
+    while not calls and time.time() < deadline:
+        time.sleep(0.01)
+    old_thread = client._hb_thread
+    # switch jobs while job-1's request is in flight; stop_heartbeat joins with a timeout
+    monkeypatch.setattr(client, "stop_heartbeat", _nonblocking_stop(client))
+    client.start_heartbeat("job-2", interval=5)
+    client.set_heartbeat_progress(step=99, phase="training")
+    release.set()
+    old_thread.join(5)
+    assert not old_thread.is_alive()
+    assert client.heartbeat_rejected is None          # job-1's 409 was not recorded against job-2
+    assert client.heartbeat_active and client._hb_job_id == "job-2"
+    assert [c["job_id"] for c in calls].count("job-1") == 1
+    assert all(c.get("step") != 99 for c in calls if c["job_id"] == "job-1")
+
+
+def _nonblocking_stop(client):
+    real = ModulatorClient.stop_heartbeat
+
+    def stop(job_id=None, timeout=5.0):
+        return real(client, job_id, timeout=0.01)
+
+    return stop
