@@ -645,11 +645,16 @@ class ModulatorClient:
                     return  # superseded by a stop or a newer job
                 step, phase = self._hb_step, self._hb_phase
             res = self.report_heartbeat(job_id, step=step, phase=phase)
-            if not self._heartbeat_current(gen):
-                return  # never act on a response for a job we no longer track
-            if res.get("status_code") in (404, 409):
-                detail = str(res.get("detail") or "job is no longer running")
-                self.heartbeat_rejected = detail
+            rejected = res.get("status_code") in (404, 409)
+            detail = str(res.get("detail") or "job is no longer running")
+            # Check the generation and record the rejection atomically, so a
+            # stop or a switch to a newer job can never slip in between.
+            with self._hb_lock:
+                if gen != self._hb_gen:
+                    return  # never act on a response for a job we no longer track
+                if rejected:
+                    self.heartbeat_rejected = detail
+            if rejected:
                 if "failed" in detail or res.get("status_code") == 404:
                     print(f"[ERROR] Platform rejected heartbeat for modulation job {job_id}: {detail}. "
                           "Results from this run will be rejected.")

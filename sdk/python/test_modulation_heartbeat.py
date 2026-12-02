@@ -301,3 +301,44 @@ def _nonblocking_stop(client):
         return real(client, job_id, timeout=0.01)
 
     return stop
+
+
+def test_rejection_is_never_recorded_after_a_switch_to_a_newer_job(client, monkeypatch):
+    """The generation check and the heartbeat_rejected write happen under one lock acquisition.
+
+    A switch to a newer job is injected right after the first lock release that
+    follows the 409 response. If the check and the write were separate, the
+    write would land after the switch and blame the newer job.
+    """
+
+    class SwitchOnRelease:
+        def __init__(self):
+            self.inner = threading.Lock()
+            self.armed = False
+
+        def __enter__(self):
+            self.inner.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            fire, self.armed = self.armed, False
+            self.inner.release()
+            if fire:  # what start_heartbeat("job-2") does under the lock
+                with self.inner:
+                    client._hb_gen += 1
+                    client._hb_job_id = "job-2"
+                    client.heartbeat_rejected = None
+            return False
+
+    lock = SwitchOnRelease()
+    client._hb_lock = lock
+
+    def post(url, headers=None, json=None, timeout=None):
+        lock.armed = True
+        return _Resp(409, {"detail": "job job-1 is failed (heartbeat_timeout)"})
+
+    monkeypatch.setattr(modulation.requests, "post", post)
+    stop = threading.Event()
+    client._heartbeat_loop("job-1", 0.01, stop, client._hb_gen)
+    assert client._hb_job_id == "job-2"
+    assert client.heartbeat_rejected is None
