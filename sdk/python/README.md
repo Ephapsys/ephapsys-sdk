@@ -155,6 +155,18 @@ resp = mod.start_job(
 print(resp)
 ```
 
+While a job runs, the client sends a heartbeat every 60 seconds from a background thread, starting when the trainer picks up the job (`wait_for_job_id`). If the trainer dies, the heartbeats stop and the platform marks the job `failed` within minutes. Attach progress cheaply from the training loop:
+
+```python
+tpl, job_id = mod.wait_for_job_id(template_id)   # starts the heartbeat
+mod.set_heartbeat_progress(phase="training")
+for step in range(steps):
+    ...
+    mod.set_heartbeat_progress(step=step + 1)    # no network call
+```
+
+Set `EPHAPSYS_HEARTBEAT_INTERVAL_SECONDS` to change the interval (0 turns it off). `mod.heartbeat_rejected` holds the platform's reason if it has already closed the job.
+
 ---
 
 ## 🔗 A2AClient (Agent-to-Agent)
