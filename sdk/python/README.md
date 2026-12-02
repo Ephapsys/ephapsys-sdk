@@ -167,6 +167,8 @@ for step in range(steps):
 
 `finalize_and_certify()` ends the heartbeat when it returns or raises. If you drive a job yourself, use `with mod.heartbeat(job_id): ...` so the heartbeat also stops on errors and interrupts. Set `EPHAPSYS_HEARTBEAT_INTERVAL_SECONDS` to change the interval (0 turns it off). `mod.heartbeat_rejected` holds the platform's reason if the job is gone or already closed.
 
+`finalize_and_certify()` uploads the run's artifacts one file per request, streamed from disk, and saves model weights in shards of at most 5 GB (`EPHAPSYS_MAX_SHARD_SIZE`). Each upload is retried with backoff on network errors and 5xx answers (`EPHAPSYS_UPLOAD_ATTEMPTS`, default 4). If a required file (weights, config, tokenizer, `ecm.pt`, `ecm.json`, `metrics.json`, `indispensability.json`) still fails, it raises `ArtifactUploadError` and does not certify the model or finish the job, so the job never shows `completed` without its weights. Reports and plots are optional and only log a warning.
+
 ---
 
 ## 🔗 A2AClient (Agent-to-Agent)

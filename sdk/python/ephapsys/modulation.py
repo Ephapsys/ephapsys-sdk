@@ -344,6 +344,143 @@ def run_ablation_probe(
 
 
 # ------------------------------------------------------------
+# Artifact upload
+# ------------------------------------------------------------
+class ArtifactUploadError(RuntimeError):
+    """A required modulation artifact (weights, config, ECM, metrics) could not be uploaded.
+
+    ``finalize_and_certify`` raises this before certifying or calling
+    ``/modulation/finish``, so a job never completes without its weights.
+    """
+
+    def __init__(self, message: str, failed: Optional[Dict[str, str]] = None,
+                 uploaded: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.failed = dict(failed or {})
+        self.uploaded = dict(uploaded or {})
+
+
+# Files written by finalize_and_certify that a published job cannot do without.
+# Everything saved by model.save_pretrained / processor.save_pretrained (weights,
+# shard index, config, tokenizer) is required as well. Reports and plots are not.
+REQUIRED_RUN_ARTIFACTS = frozenset({"ecm.pt", "ecm.json", "metrics.json", "indispensability.json"})
+
+# save_pretrained writes one file up to this size (transformers 5 defaults to
+# 50GB, which puts a whole 9B model in one ~18 GB file and one upload request).
+DEFAULT_MAX_SHARD_SIZE = "5GB"
+
+_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+def _env_number(name: str, default: float, cast=float):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return cast(raw)
+    except ValueError:
+        _log.warning("ignoring %s=%r", name, raw)
+        return default
+
+
+def _upload_settings() -> Dict[str, float]:
+    """Retry/timeout settings for artifact uploads (env overrides for slow links)."""
+    return {
+        "attempts": max(1, _env_number("EPHAPSYS_UPLOAD_ATTEMPTS", 4, int)),
+        "backoff": max(0.0, _env_number("EPHAPSYS_UPLOAD_BACKOFF_SECONDS", 5.0)),
+        "backoff_max": max(0.0, _env_number("EPHAPSYS_UPLOAD_BACKOFF_MAX_SECONDS", 60.0)),
+        "connect_timeout": _env_number("EPHAPSYS_UPLOAD_CONNECT_TIMEOUT_SECONDS", 30.0),
+        # Read timeout covers the server hashing and storing a multi-GB file
+        # after the last byte is sent, before it answers.
+        "read_timeout": _env_number("EPHAPSYS_UPLOAD_READ_TIMEOUT_SECONDS", 3600.0),
+    }
+
+
+class _MultipartFileBody:
+    """One file as a multipart/form-data body, streamed from disk.
+
+    ``requests`` reads a whole file into memory when it is passed via
+    ``files=``; a 9B model would need ~18 GB of RAM just to build the request.
+    This yields the body in chunks and exposes ``len`` so requests sends a
+    Content-Length (proxies with request buffering off need it).
+    """
+
+    CHUNK = 8 << 20
+
+    def __init__(self, fields: Dict[str, str], file_field: str, path: str, filename: str,
+                 content_type: str = "application/octet-stream"):
+        import uuid
+
+        boundary = f"ephapsys-{uuid.uuid4().hex}"
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        safe_name = filename.replace("\\", "_").replace('"', "_").replace("\r", "_").replace("\n", "_")
+        head = b"".join(
+            (f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n').encode("utf-8")
+            for k, v in fields.items() if v is not None
+        )
+        head += (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+        self._head = head
+        self._tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        self._path = path
+        self.len = len(head) + os.path.getsize(path) + len(self._tail)
+
+    def __iter__(self):
+        yield self._head
+        with open(self._path, "rb") as fh:
+            while True:
+                chunk = fh.read(self.CHUNK)
+                if not chunk:
+                    break
+                yield chunk
+        yield self._tail
+
+
+def _upload_one_artifact(base_url: str, api_key: str, model_id: str, path: str,
+                         job_id: Optional[str], settings: Dict[str, float]) -> Dict[str, Any]:
+    """POST one file to /modulation/artifacts/upload, retrying transient failures.
+
+    Returns the server's entry for the file. Raises the last error when every
+    attempt fails, or at once for a non-retryable answer (auth, 404, 409, 413).
+    """
+    import time
+
+    fname = os.path.basename(path)
+    attempts = int(settings["attempts"])
+    last_error: Optional[Exception] = None
+    for attempt in range(1, attempts + 1):
+        body = _MultipartFileBody({"model_id": model_id, "job_id": job_id}, "files", path, fname)
+        try:
+            r = requests.post(
+                f"{base_url}/modulation/artifacts/upload",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": body.content_type},
+                data=body,
+                timeout=(settings["connect_timeout"], settings["read_timeout"]),
+            )
+            if r.status_code in _RETRYABLE_STATUS:
+                raise requests.HTTPError(f"{r.status_code} {r.text[:300]}", response=r)
+            if not r.ok:
+                # Not worth retrying: wrong token, unknown model, job already
+                # failed (409), file larger than the server accepts (413)...
+                raise ArtifactUploadError(f"{fname}: {r.status_code} {r.text[:300]}")
+            entry = (r.json().get("artifacts") or {}).get(fname)
+            if not entry:
+                raise requests.HTTPError(f"server did not record {fname}: {r.text[:300]}", response=r)
+            return entry
+        except ArtifactUploadError:
+            raise
+        except (requests.RequestException, ValueError, OSError) as e:
+            last_error = e
+            if attempt < attempts:
+                delay = min(settings["backoff"] * (2 ** (attempt - 1)), settings["backoff_max"])
+                print(f"[WARN] Upload of {fname} failed (attempt {attempt}/{attempts}): {e}; retrying in {delay:.0f}s")
+                time.sleep(delay)
+    raise ArtifactUploadError(f"{fname}: {last_error}") from last_error
+
+
+# ------------------------------------------------------------
 # ModulatorClient: AOC-driven modulation on Model Templates
 # ------------------------------------------------------------
 class ModulatorClient:
@@ -899,26 +1036,40 @@ class ModulatorClient:
         return "rms:" + hashlib.sha256(str(rms).encode()).hexdigest()
 
     @staticmethod
-    def upload_artifacts(base_url: str, api_key: str, model_id: str, paths: list[str]) -> Dict[str, Any]:
-        urls = {}
-        try:
-            files_payload = []
-            for path in paths:
-                fname = os.path.basename(path)
-                files_payload.append(("files", (fname, open(path, "rb"), "application/octet-stream")))
-            r = requests.post(f"{base_url}/modulation/artifacts/upload",
-                              headers={"Authorization": f"Bearer {api_key}"},
-                              data={"model_id": model_id}, files=files_payload)
-            r.raise_for_status()
-            resp = r.json()
-            urls.update(resp.get("artifacts", {}))
-            print(f"[INFO] Uploaded {len(paths)} artifacts → {list(urls.keys())}")
-        except Exception as e:
-            print(f"[WARN] Failed to upload artifacts: {e}")
-        finally:
-            for _, (fname, fh, _) in files_payload:
-                try: fh.close()
-                except: pass
+    def upload_artifacts(base_url: str, api_key: str, model_id: str, paths: list[str],
+                         required: Optional[Iterable[str]] = None,
+                         job_id: Optional[str] = None) -> Dict[str, Any]:
+        """Upload run artifacts, one file per request, streamed from disk.
+
+        Each file is retried with exponential backoff on network errors and
+        5xx/429 answers (``EPHAPSYS_UPLOAD_ATTEMPTS``, default 4). A required
+        file that still fails raises :class:`ArtifactUploadError`; an optional
+        one (a path not in ``required``) only logs a warning.
+
+        ``required`` lists the paths that must arrive. ``None`` (the default)
+        means every path is required.
+
+        Returns ``{filename: server entry}`` for the files that were uploaded.
+        """
+        base_url = base_url.rstrip("/")
+        required_set = None if required is None else {os.path.abspath(p) for p in required}
+        settings = _upload_settings()
+        urls: Dict[str, Any] = {}
+        for path in paths:
+            fname = os.path.basename(path)
+            is_required = required_set is None or os.path.abspath(path) in required_set
+            try:
+                size = os.path.getsize(path)
+                urls[fname] = _upload_one_artifact(base_url, api_key, model_id, path, job_id, settings)
+                print(f"[INFO] Uploaded {fname} ({size / 1e6:.1f} MB)")
+            except Exception as e:
+                if is_required:
+                    raise ArtifactUploadError(
+                        f"Required artifact {fname} was not uploaded: {e}",
+                        failed={fname: str(e)}, uploaded=urls,
+                    ) from e
+                print(f"[WARN] Optional artifact {fname} was not uploaded: {e}")
+        print(f"[INFO] Uploaded {len(urls)}/{len(paths)} artifacts → {list(urls.keys())}")
         return urls
 
     # ------------------ Finalize ------------------
@@ -1528,25 +1679,36 @@ class ModulatorClient:
         # === Save model & upload artifacts ===
         modulated_dir = os.path.join(run_dir, "modulated_model")
         os.makedirs(modulated_dir, exist_ok=True)
-        model.save_pretrained(modulated_dir)
+        # Shard the weights so no single upload request carries a whole large
+        # model (EPHAPSYS_MAX_SHARD_SIZE, default 5GB). Small models still
+        # save as one model.safetensors.
+        max_shard_size = os.getenv("EPHAPSYS_MAX_SHARD_SIZE", "").strip() or DEFAULT_MAX_SHARD_SIZE
+        try:
+            model.save_pretrained(modulated_dir, max_shard_size=max_shard_size)
+        except TypeError:
+            model.save_pretrained(modulated_dir)  # non-transformers model without sharding support
         processor.save_pretrained(modulated_dir)
 
-        # artifact_paths = [
-        #     metrics_path, ecm_json_path, ecm_pt_path, report_md_path,
-        #     metrics_csv_path, plot_loss, plot_acc, plot_ppl, plot_path
-        # ]
-
-        artifact_paths = [
+        run_artifacts = [
             metrics_path, ecm_json_path, ecm_pt_path, report_md_path,
             metrics_csv_path, plot_loss, plot_acc, plot_ppl, indisp_path,
         ]
-
-        artifact_paths = [p for p in artifact_paths if p and os.path.exists(p)]
+        artifact_paths = [p for p in run_artifacts if p and os.path.exists(p)]
+        required_paths = [p for p in artifact_paths if os.path.basename(p) in REQUIRED_RUN_ARTIFACTS]
         for root, _, files in os.walk(modulated_dir):
-            for fn in files:
-                artifact_paths.append(os.path.join(root, fn))
+            for fn in sorted(files):
+                path = os.path.join(root, fn)
+                artifact_paths.append(path)
+                required_paths.append(path)  # weights, shard index, config, tokenizer
 
-        artifact_urls = self.upload_artifacts(self.base_url, self.api_key, model_template_id, artifact_paths)
+        # Raises ArtifactUploadError when a required file can't be uploaded, so
+        # the model is never certified and /modulation/finish is never called
+        # for a job without its weights. The heartbeat stops (finalize_and_certify's
+        # finally) and the platform's watchdog marks the job failed.
+        artifact_urls = self.upload_artifacts(
+            self.base_url, self.api_key, model_template_id, artifact_paths,
+            required=required_paths, job_id=job_id,
+        )
 
         # === Certify & Finish ===
         cert_url = f"{self.base_url}/models/{model_template_id}/certify"
