@@ -1,11 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 from typing import Any, Dict, Iterable, Optional
-import contextlib, os, json, hashlib, requests, torch, logging
+import contextlib, os, json, hashlib, requests, torch, logging, threading
 import torch.nn as nn
 from ephapsys.ecm import inject_ecm
 
 _log = logging.getLogger("ephapsys.modulation")
 _debug = os.getenv("EPHAPSYS_DEBUG", "0") == "1"
+
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 60.0
+
+
+def _heartbeat_interval_from_env() -> float:
+    """Trainer heartbeat interval; EPHAPSYS_HEARTBEAT_INTERVAL_SECONDS=0 disables it."""
+    raw = os.getenv("EPHAPSYS_HEARTBEAT_INTERVAL_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+    try:
+        return float(raw)
+    except ValueError:
+        _log.warning("ignoring EPHAPSYS_HEARTBEAT_INTERVAL_SECONDS=%r", raw)
+        return DEFAULT_HEARTBEAT_INTERVAL_SECONDS
 
 
 def _is_ecm_forward_hook(hook):
@@ -348,6 +362,15 @@ class ModulatorClient:
         self.mtls_key = mtls_key
         # Map job_id → model_template_id so helper calls can enrich payloads automatically
         self._job_models: Dict[str, str] = {}
+        # Background heartbeat (see start_heartbeat)
+        self._hb_lock = threading.Lock()
+        self._hb_thread: Optional[threading.Thread] = None
+        self._hb_stop: Optional[threading.Event] = None
+        self._hb_job_id: Optional[str] = None
+        self._hb_gen = 0  # bumped on every start/stop; a thread only reports for its own generation
+        self._hb_step: Optional[int] = None
+        self._hb_phase: Optional[str] = None
+        self.heartbeat_rejected: Optional[str] = None
 
     @classmethod
     def from_env(cls):
@@ -388,6 +411,9 @@ class ModulatorClient:
                 time.sleep(poll_sec)
         print(f"[INFO] Trainer picked up job {job_id}")
         self._job_models[job_id] = template_id
+        # Keep the platform watchdog informed for the whole run (model download,
+        # training, eval, upload), not just between training steps.
+        self.start_heartbeat(job_id)
         return tpl, job_id
 
     # ------------------ Job Lifecycle ------------------
@@ -442,6 +468,7 @@ class ModulatorClient:
 
 
     def stop_job(self, job_id: str, model_template_id: str) -> Dict:
+        self.stop_heartbeat(job_id)
         url = f"{self.base_url}/modulation/stop"
         body = {"job_id": job_id, "model_template_id": model_template_id}
         resp = requests.post(url, headers=self._auth(), json=body, timeout=60)
@@ -449,6 +476,7 @@ class ModulatorClient:
 
     def complete_job(self, job_id: str, artifact_urls: Optional[Dict] = None,
                      ecm_digest: Optional[str] = None) -> Dict:
+        self.stop_heartbeat(job_id)
         url = f"{self.base_url}/modulation/complete"
         body = {"job_id": job_id, "artifact_urls": artifact_urls or {}}
         if ecm_digest:
@@ -456,6 +484,191 @@ class ModulatorClient:
         resp = requests.post(url, headers=self._auth(), json=body, timeout=60)
         return resp.json()
 
+
+    def report_heartbeat(
+        self,
+        job_id: str,
+        step: Optional[int] = None,
+        phase: Optional[str] = None,
+    ) -> Dict:
+        """
+        Send one liveness heartbeat to the AOC backend.
+
+        Most trainers do not need to call this: ``wait_for_job_id`` starts a
+        background thread (``start_heartbeat``) that sends one every 60 s. Use
+        ``set_heartbeat_progress`` to attach the current step and phase.
+
+        The platform marks a job failed when its heartbeats stop for a while
+        (10 minutes by default); after that, heartbeats are rejected with 409.
+
+        Args:
+            job_id: The modulation job ID.
+            step: Current training step (optional).
+            phase: Current trainer phase, e.g. "loading", "training",
+                   "evaluating", "uploading" (optional).
+
+        Returns:
+            Backend response dict. On failure: ``{}`` for network or server
+            errors, or ``{"ok": False, "status_code": 404 | 409, "detail": ...}``
+            when the backend says the job does not exist or is no longer live. Never raises, so
+            the training loop is never interrupted by a heartbeat.
+        """
+        url = f"{self.base_url}/modulation/heartbeat"
+        body: Dict[str, Any] = {"job_id": job_id}
+        if step is not None:
+            body["step"] = int(step)
+        if phase is not None:
+            body["phase"] = str(phase)
+        try:
+            resp = requests.post(url, headers=self._auth(), json=body, timeout=10)
+            if resp.status_code in (404, 409):
+                try:
+                    detail = resp.json().get("detail")
+                except Exception:
+                    detail = resp.text[:200]
+                default = "job not found" if resp.status_code == 404 else "job is no longer running"
+                return {"ok": False, "status_code": resp.status_code, "detail": detail or default}
+            if not resp.ok:
+                _log.warning("report_heartbeat failed: %s %s", resp.status_code, resp.text[:200])
+                return {}
+            return resp.json()
+        except Exception as exc:
+            _log.warning("report_heartbeat error: %s", exc)
+            return {}
+
+    # ------------------ Background heartbeat ------------------
+    def set_heartbeat_progress(self, step: Optional[int] = None, phase: Optional[str] = None) -> None:
+        """Record the current step and/or phase; the next heartbeat carries them.
+
+        Cheap (no network call), safe to call every training step.
+        """
+        with self._hb_lock:
+            if step is not None:
+                self._hb_step = int(step)
+            if phase is not None:
+                self._hb_phase = str(phase)
+
+    def start_heartbeat(self, job_id: str, interval: Optional[float] = None) -> bool:
+        """Start a daemon thread that sends a heartbeat for ``job_id`` every ``interval`` seconds.
+
+        Called automatically by ``wait_for_job_id``. The default interval is
+        60 s, or ``EPHAPSYS_HEARTBEAT_INTERVAL_SECONDS`` if set; 0 disables
+        heartbeats. Calling it again for the same job is a no-op; for another
+        job it switches over. The thread stops on ``stop_heartbeat``,
+        ``stop_job``/``complete_job``/``finalize_and_certify`` for this job,
+        when the platform says the job is gone (404) or no longer live (409),
+        or when the process exits. Prefer ``with client.heartbeat(job_id):``
+        when you manage the job yourself, so it also stops on errors.
+
+        Returns True if a heartbeat thread is running for ``job_id``.
+        """
+        if not job_id:
+            return False
+        if interval is None:
+            interval = _heartbeat_interval_from_env()
+        interval = float(interval)
+        if interval <= 0:
+            return False
+        interval = max(interval, 5.0)
+        with self._hb_lock:
+            if self._hb_thread is not None and self._hb_thread.is_alive() and self._hb_job_id == job_id:
+                return True
+        self.stop_heartbeat()
+        stop = threading.Event()
+        with self._hb_lock:
+            self._hb_gen += 1
+            gen = self._hb_gen
+            thread = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(job_id, interval, stop, gen),
+                name=f"ephapsys-heartbeat-{job_id[:8]}",
+                daemon=True,
+            )
+            self._hb_stop = stop
+            self._hb_thread = thread
+            self._hb_job_id = job_id
+            self._hb_step = None
+            self._hb_phase = None
+            self.heartbeat_rejected = None
+        thread.start()
+        return True
+
+    def stop_heartbeat(self, job_id: Optional[str] = None, timeout: float = 5.0) -> None:
+        """Stop the background heartbeat thread, if any.
+
+        With ``job_id``, only stops if the heartbeat is for that job, so
+        cleanup for an old job never stops the heartbeat of a newer one.
+        """
+        with self._hb_lock:
+            if job_id is not None and job_id != self._hb_job_id:
+                return
+            thread, stop = self._hb_thread, self._hb_stop
+            self._hb_gen += 1  # fences the old thread even if it is mid-request
+            self._hb_thread = None
+            self._hb_stop = None
+            self._hb_job_id = None
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    @contextlib.contextmanager
+    def heartbeat(self, job_id: str, interval: Optional[float] = None):
+        """Context manager: heartbeat for ``job_id`` while the block runs.
+
+        Stops in ``finally``, so it also stops when the block raises or the run
+        is interrupted (KeyboardInterrupt, SystemExit).
+        """
+        self.start_heartbeat(job_id, interval)
+        try:
+            yield self
+        finally:
+            self.stop_heartbeat(job_id)
+
+    @property
+    def heartbeat_active(self) -> bool:
+        thread = self._hb_thread
+        return bool(thread is not None and thread.is_alive())
+
+    def _heartbeat_current(self, gen: int) -> bool:
+        with self._hb_lock:
+            return gen == self._hb_gen
+
+    def _heartbeat_loop(self, job_id: str, interval: float, stop: threading.Event, gen: Optional[int] = None) -> None:
+        if gen is None:
+            with self._hb_lock:
+                gen = self._hb_gen
+        failures = 0
+        while not stop.is_set():
+            with self._hb_lock:
+                if gen != self._hb_gen:
+                    return  # superseded by a stop or a newer job
+                step, phase = self._hb_step, self._hb_phase
+            res = self.report_heartbeat(job_id, step=step, phase=phase)
+            if not self._heartbeat_current(gen):
+                return  # never act on a response for a job we no longer track
+            if res.get("status_code") in (404, 409):
+                detail = str(res.get("detail") or "job is no longer running")
+                self.heartbeat_rejected = detail
+                if "failed" in detail or res.get("status_code") == 404:
+                    print(f"[ERROR] Platform rejected heartbeat for modulation job {job_id}: {detail}. "
+                          "Results from this run will be rejected.")
+                else:
+                    _log.info("heartbeat stopped for job %s: %s", job_id, detail)
+                break
+            if res:
+                failures = 0
+            else:
+                failures += 1
+                if failures in (3, 10) or failures % 30 == 0:
+                    print(f"[WARN] {failures} heartbeats in a row failed for job {job_id}; "
+                          "the platform may mark this job failed if this continues.")
+            stop.wait(interval)
+        with self._hb_lock:
+            if self._hb_gen == gen and self._hb_stop is stop:
+                self._hb_thread = None
+                self._hb_stop = None
+                self._hb_job_id = None
 
     def report_metrics(self, job_id: str, metrics: Iterable[Dict], model_id: Optional[str] = None) -> Dict:
         url = f"{self.base_url}/modulation/metrics"
@@ -711,6 +924,29 @@ class ModulatorClient:
         baseline_metrics: Optional[dict] = None,
         exp_config: Optional[dict] = None,  # new optional argument for experiment summary
         indispensability_metrics: Optional[dict] = None,  # ablation probe results
+    ):
+        """Upload artifacts, call /modulation/finish and certify. Ends the job's heartbeat.
+
+        The heartbeat keeps running during uploads (so a long upload does not
+        look like a dead trainer) and is stopped in ``finally``, whether this
+        succeeds, raises or is interrupted.
+        """
+        try:
+            return self._finalize_and_certify(
+                run_dir, model, processor, metrics, variant, job_id, model_template_id,
+                all_metrics=all_metrics, baseline_metrics=baseline_metrics,
+                exp_config=exp_config, indispensability_metrics=indispensability_metrics,
+            )
+        finally:
+            self.stop_heartbeat(job_id)
+
+    def _finalize_and_certify(
+        self, run_dir: str, model, processor,
+        metrics: dict, variant: str, job_id: str, model_template_id: str,
+        all_metrics: Optional[list] = None,
+        baseline_metrics: Optional[dict] = None,
+        exp_config: Optional[dict] = None,
+        indispensability_metrics: Optional[dict] = None,
     ):
 
         # === DEBUG LOGGING (temporary instrumentation) ===
