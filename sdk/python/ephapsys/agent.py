@@ -1441,7 +1441,7 @@ class TrustedAgent:
         elif anchor == "hsm":
             ev = self._collect_hsm_evidence(nonce_b64) if evidence is None else evidence
         else:  # "none"
-            ev = {"dev": True, "nonce_b64": nonce_b64, "note": "No anchor (software only)"}
+            ev = self._collect_none_evidence(nonce_b64)
 
         ev["auth_pub_pem"] = self._ensure_auth_pub_pem()
 
@@ -1461,6 +1461,16 @@ class TrustedAgent:
         )
 
         return self._adopt_instance(resp)
+
+    def _collect_none_evidence(self, nonce_b64: Optional[str]) -> Dict[str, Any]:
+        """Software-only evidence. It names the device (EPHAPSYS_DEVICE_ID, else HOSTNAME) when one is set, so a
+        device credential bound to that device can be checked against it, as for the hsm anchor."""
+        from .auth import resolve_device_id
+        ev: Dict[str, Any] = {"dev": True, "nonce_b64": nonce_b64, "note": "No anchor (software only)"}
+        device = resolve_device_id()
+        if device != "unknown-device":
+            ev["device_id"] = device
+        return ev
 
     def _adopt_instance(self, resp: Dict[str, Any]) -> Dict[str, Any]:
         inst = resp.get("agent")
