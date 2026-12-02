@@ -3289,6 +3289,59 @@ class TrustedAgent:
                 return node
         return model
 
+    # Minimum fraction of the model's (non-ECM) parameter values, counted by numel(),
+    # that must be restored from the checkpoint. Below this the model would run on
+    # mostly random weights.
+    _MIN_STATE_DICT_COVERAGE = 0.5
+
+    @staticmethod
+    def _check_state_dict_coverage(
+        model: Any, missing_keys: List[str], unexpected_keys: List[str], source: str
+    ) -> None:
+        """Fail if loading restored too few of the model's weights.
+
+        Coverage is measured in parameter values (numel), not tensor count, so a few
+        small tensors cannot hide a missing large matrix. Shared/tied parameters are
+        counted once and treated as loaded if any of their names was loaded. ECM
+        parameters (lambda_ecm) are installed before loading and may legitimately be
+        absent from the checkpoint, so they are not counted.
+        """
+        def _is_ecm(name: str) -> bool:
+            return name.rsplit(".", 1)[-1] == "lambda_ecm"
+
+        missing_names = set(missing_keys)
+        params: Dict[int, Tuple[int, List[str]]] = {}
+        for name, param in model.named_parameters(remove_duplicate=False):
+            if _is_ecm(name):
+                continue
+            entry = params.setdefault(id(param), (int(param.numel()), []))
+            entry[1].append(name)
+
+        total = sum(numel for numel, _ in params.values())
+        missing = [(numel, names[0]) for numel, names in params.values()
+                   if all(n in missing_names for n in names)]
+        loaded = total - sum(numel for numel, _ in missing)
+        missing_examples = sorted(name for _, name in missing)[:3]
+        if total:
+            coverage = loaded / total
+            if loaded == 0 or coverage < TrustedAgent._MIN_STATE_DICT_COVERAGE:
+                raise RuntimeError(
+                    f"[SDK][Language] Weights under {source} do not match the model: only "
+                    f"{loaded}/{total} parameter values loaded ({len(params) - len(missing)}/{len(params)} "
+                    f"tensors; {len(unexpected_keys)} unexpected checkpoint keys, e.g. "
+                    f"{list(unexpected_keys)[:3]}; missing e.g. {missing_examples}). "
+                    "Refusing to run with randomly initialised weights."
+                )
+        if missing:
+            logger.warning(
+                "[SDK][Language] Partial weight load from %s: %d/%d parameter values loaded, "
+                "%d tensors missing, %d unexpected keys",
+                source, loaded, total, len(missing), len(unexpected_keys),
+            )
+            logger.debug("[SDK][Language] Missing parameters after load: %s", sorted(name for _, name in missing))
+        elif unexpected_keys:
+            logger.debug("[SDK][Language] Unexpected keys after load: %s", unexpected_keys)
+
     def _load_model_state_dict(self, model_dir: str) -> Optional[Dict[str, Any]]:
         path = pathlib.Path(model_dir)
         try:
@@ -3316,42 +3369,44 @@ class TrustedAgent:
 
         single_safe = path / "model.safetensors"
         if single_safe.exists():
+            # model.safetensors is the canonical weight file. If it is present but
+            # unreadable (corrupt or truncated download), do not fall back to other
+            # weight files in the folder: they may be a different checkpoint (e.g. the
+            # base model a modulated model was derived from).
             state = _load_safetensors(single_safe)
-            if state:
-                return state
+            if not state:
+                raise RuntimeError(
+                    f"[SDK][Language] {single_safe} exists but could not be loaded; "
+                    "refusing to fall back to other weight files (corrupt or truncated download?)"
+                )
+            return state
 
         index_path = path / "model.safetensors.index.json"
         if index_path.exists():
+            # Without model.safetensors, a sharded index is authoritative in the same way:
+            # an unreadable index or a missing/unreadable shard is an error, not a reason
+            # to pick up some other weight file from the folder.
             if load_safetensors is None:
-                logger.warning(
-                    "[SDK][Language] safetensors not installed; cannot read sharded weights %s",
-                    index_path,
+                raise RuntimeError(
+                    f"[SDK][Language] safetensors not installed; cannot read sharded weights {index_path}"
                 )
-            else:
-                try:
-                    index_data = json.loads(index_path.read_text())
-                    weight_map = index_data.get("weight_map", {})
-                    state: Dict[str, Any] = {}
-                    loaded_shards: Set[str] = set()
-                    for shard in weight_map.values():
-                        if shard in loaded_shards:
-                            continue
-                        shard_path = path / shard
-                        if not shard_path.exists():
-                            logger.warning("[SDK][Language] Missing shard file %s", shard_path)
-                            continue
-                        shard_state = _load_safetensors(shard_path)
-                        if shard_state:
-                            state.update(shard_state)
-                            loaded_shards.add(shard)
-                    if state:
-                        return state
-                except Exception as exc:
-                    logger.warning(
-                        "[SDK][Language] Failed to load sharded state dict from %s: %s",
-                        index_path,
-                        exc,
+            try:
+                weight_map = json.loads(index_path.read_text()).get("weight_map")
+            except Exception as exc:
+                raise RuntimeError(f"[SDK][Language] Cannot read {index_path}: {exc}") from exc
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise RuntimeError(f"[SDK][Language] {index_path} has no weight_map entries")
+            state: Dict[str, Any] = {}
+            for shard in sorted(set(weight_map.values())):
+                shard_path = path / str(shard)
+                shard_state = _load_safetensors(shard_path) if shard_path.exists() else None
+                if not shard_state:
+                    raise RuntimeError(
+                        f"[SDK][Language] Shard {shard_path} listed in {index_path} is missing or "
+                        "could not be loaded; refusing to fall back to other weight files"
                     )
+                state.update(shard_state)
+            return state
 
         bin_candidates = [
             path / "pytorch_model.bin",
@@ -3756,10 +3811,7 @@ class TrustedAgent:
                 # Install ECM hooks/parameters before weights are loaded so state_dict restores λ without warnings
                 self._apply_ecm_if_available(model, runtime, install_only=True)
                 missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
-                if missing_keys:
-                    logger.debug("[SDK][Language] Missing keys after load: %s", missing_keys)
-                if unexpected_keys:
-                    logger.debug("[SDK][Language] Unexpected keys after load: %s", unexpected_keys)
+                self._check_state_dict_coverage(model, missing_keys, unexpected_keys, model_path)
                 model = self._normalize_model_dtype(model)
             else:
                 if state_dict and not can_init_from_config:
@@ -3778,7 +3830,15 @@ class TrustedAgent:
                         model_path,
                     )
                 with self._suppress_transformers_warnings():
-                    model = model_cls.from_pretrained(model_path, config=cfg)
+                    model, loading_info = model_cls.from_pretrained(
+                        model_path, config=cfg, output_loading_info=True
+                    )
+                self._check_state_dict_coverage(
+                    model,
+                    (loading_info or {}).get("missing_keys") or [],
+                    (loading_info or {}).get("unexpected_keys") or [],
+                    model_path,
+                )
                 model = self._normalize_model_dtype(model)
 
             self._apply_ecm_if_available(model, runtime)
