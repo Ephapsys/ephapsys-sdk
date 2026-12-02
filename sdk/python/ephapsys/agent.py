@@ -2780,36 +2780,49 @@ class TrustedAgent:
 
     @staticmethod
     def _listed_ecm(arts: Dict[str, Any]) -> Optional[str]:
-        """The manifest key of an ECM listed among a model's plain artifacts (key "ecm", or a file named
-        *ecm.pt), or None. ecm.json (settings record) is not an ECM tensor."""
+        """The manifest key of an ECM tensor listed among a model's plain artifacts, or None. The file name
+        decides: a *.json file (ecm.json, the settings record) is never an ECM, even under the key "ecm";
+        the key "ecm" is accepted when its file is a *.pt or unnamed, any key whose file is *ecm.pt too."""
         for name, meta in (arts or {}).items():
-            fname = str((meta or {}).get("file_name") or name) if isinstance(meta, dict) else str(name)
-            if name == "ecm" or fname.endswith("ecm.pt"):
+            fname = pathlib.PurePosixPath(str((meta or {}).get("file_name") or "") if isinstance(meta, dict) else "").name
+            lower = fname.lower()
+            if lower.endswith(".json"):
+                continue
+            if lower.endswith("ecm.pt") or (name == "ecm" and (not fname or lower.endswith(".pt"))):
                 return name
         return None
 
-    def _software_anchor_mode(self) -> bool:
-        """True only when the platform reports this instance as personalized without a hardware anchor
-        (anchor "none", mode "insecure"). Any error counts as secure."""
-        cached = getattr(self, "_insecure_mode_cache", None)
-        if cached is not None:
-            return cached
+    @staticmethod
+    def _anchor_mode_from(st_full: Dict[str, Any]) -> Tuple[Optional[str], str]:
+        state = (st_full or {}).get("state", {}) or {}
+        anchor = (st_full or {}).get("anchor") or state.get("anchor")
+        mode = (st_full or {}).get("mode") or ("insecure" if anchor == "none" else "secure")
+        return anchor, mode
+
+    def _fresh_software_anchor_mode(self) -> bool:
+        """Read status now (no status cache) and return True only for anchor "none" / mode "insecure".
+        Any error counts as secure."""
         try:
-            anchor, mode = self.get_anchor_mode()
-            insecure = anchor == "none" and mode == "insecure"
+            doc = request("GET", self.api_base, f"/agents/{self.agent_id}/status",
+                          headers=self._headers(), verify_ssl=self.verify_ssl)
+            anchor, mode = self._anchor_mode_from(doc)
+            return anchor == "none" and mode == "insecure"
         except Exception as exc:
             logger.warning("[SDK][ECM] Anchor mode unknown (%s); a listed ECM is not used", exc)
-            insecure = False
-        self._insecure_mode_cache = insecure
-        return insecure
+            return False
 
-    def _use_listed_ecm(self, mid: str, kind: str, name: str, meta: Dict[str, Any],
-                        local_paths: Dict[str, Any], strict_sie: bool) -> None:
-        """Apply a listed (plaintext) ECM on a software-anchor device; ignore it everywhere else."""
-        if strict_sie or not self._software_anchor_mode():
+    def _use_listed_ecm(self, mid: str, kind: str, name: str, meta: Dict[str, Any], path: Optional[str],
+                        strict_sie: bool, build_insecure: Dict[str, bool]) -> Optional[str]:
+        """The local path of a listed (plaintext) ECM to apply on a software-anchor device, or None (ignored).
+        The insecure decision is made once per runtime build from a fresh status read."""
+        if strict_sie:
+            logger.warning("[SDK][ECM] A plaintext ECM is listed for %s (%s) on a PKCS#11/KMS instance; ignored", kind, mid)
+            return None
+        if "insecure" not in build_insecure:
+            build_insecure["insecure"] = self._fresh_software_anchor_mode()
+        if not build_insecure["insecure"]:
             logger.warning("[SDK][ECM] A plaintext ECM is listed for %s (%s) on a secure instance; ignored", kind, mid)
-            return
-        path = local_paths.get(name)
+            return None
         expected = str((meta or {}).get("sha256") or "").lower().removeprefix("sha256:")
         if not expected:
             raise RuntimeError(f"Listed ECM for model {mid} ({kind}) has no digest; refusing to apply it")
@@ -2818,9 +2831,9 @@ class TrustedAgent:
         got = sha256_file(str(path)).lower()
         if got != expected:
             raise RuntimeError(f"Listed ECM digest mismatch for model {mid} ({kind}): got {got}, expected {expected}")
-        local_paths["ecm_path"] = str(path)
         logger.warning("[SDK][ECM] Software anchor: applying the listed plaintext ECM for %s (%s); test devices only",
                        kind, mid)
+        return str(path)
 
     def _adapt_state_path(self, kind: str) -> pathlib.Path:
         return self._adapt_state_dir() / f"{kind}.json"
@@ -2847,6 +2860,7 @@ class TrustedAgent:
             raise RuntimeError("Manifest not available or empty")
 
         runtimes: Dict[str, Dict[str, Any]] = {}
+        build_insecure: Dict[str, bool] = {}  # software-anchor decision for THIS build only (fresh status)
 
         for entry in manifest["models"]:
             model_start = time.time()
@@ -2869,7 +2883,8 @@ class TrustedAgent:
             # Pre-fetch GCS signed URLs for this model
             self._signed_urls_cache = self._fetch_signed_artifact_urls(mid, entry)
 
-            local_paths: Dict[str, Any] = self._prepare_artifacts_parallel(mid, arts, model_dir)
+            downloaded: Dict[str, str] = self._prepare_artifacts_parallel(mid, arts, model_dir)
+            local_paths: Dict[str, Any] = dict(downloaded)
 
             # ✅ Handle ECM securely (via SIEManager)
             if "cipher_ecm_uri" in entry:
@@ -2910,10 +2925,15 @@ class TrustedAgent:
             # A software-anchor (insecure) device has no SIE enrollment: the platform lists the ECM like the
             # other files instead (staging SIM-AP- test devices only; production never does). Apply it only
             # when the platform reports this instance as insecure and the file matches the manifest digest.
-            if "ecm_bytes" not in local_paths and "ecm_path" not in local_paths:
+            # The gate is the delivery path the manifest selected, not whether ECM data arrived: an entry
+            # that offers cipher_ecm_uri or ecm_uri never falls back to a listed file, even if that load failed.
+            if "cipher_ecm_uri" not in entry and not entry.get("ecm_uri"):
                 listed = self._listed_ecm(arts)
                 if listed is not None:
-                    self._use_listed_ecm(mid, kind, listed, arts[listed], local_paths, strict_sie)
+                    path = self._use_listed_ecm(mid, kind, listed, arts[listed], downloaded.get(listed),
+                                                strict_sie, build_insecure)
+                    if path:
+                        local_paths["ecm_path"] = path
 
             # ✅ register model runtime
             local_paths["model_path"] = str(model_dir)
