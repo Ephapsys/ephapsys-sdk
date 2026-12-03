@@ -2778,17 +2778,51 @@ class TrustedAgent:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    # Runtime slots only the SDK's own handlers set. A downloaded artifact that happens to carry one of
+    # these names (or a leading underscore) never reaches the runtime under that name: an artifact called
+    # "ecm_path" must not be able to stand in for an ECM that no delivery handler accepted.
+    _RESERVED_RUNTIME_KEYS = frozenset({
+        "ecm_path", "ecm_bytes", "model_path", "kind", "config", "ephaptic", "model_id", "gguf_path",
+    })
+
+    @classmethod
+    def _artifact_runtime_paths(cls, downloaded: Dict[str, Any]) -> Dict[str, Any]:
+        """The downloaded artifacts as runtime entries, without any reserved runtime slot."""
+        out: Dict[str, Any] = {}
+        for name, path in (downloaded or {}).items():
+            if name in cls._RESERVED_RUNTIME_KEYS or str(name).startswith("_"):
+                logger.warning("[SDK] Artifact %r uses a reserved runtime name; not exposed to the runtime", name)
+                continue
+            out[name] = path
+        return out
+
+    @staticmethod
+    def _artifact_file_names(meta: Any) -> List[str]:
+        """Every file name an artifact's metadata reveals: file_name, else the last path segment of its
+        url / storage_path / path / uri (query strings stripped)."""
+        if not isinstance(meta, dict):
+            return []
+        names: List[str] = []
+        for key in ("file_name", "url", "storage_path", "path", "uri", "gcs_uri"):
+            raw = str(meta.get(key) or "").split("?", 1)[0].split("#", 1)[0]
+            base = pathlib.PurePosixPath(raw).name if raw else ""
+            if base:
+                names.append(base)
+        return names
+
     @staticmethod
     def _listed_ecm(arts: Dict[str, Any]) -> Optional[str]:
-        """The manifest key of an ECM tensor listed among a model's plain artifacts, or None. The file name
-        decides: a *.json file (ecm.json, the settings record) is never an ECM, even under the key "ecm";
-        the key "ecm" is accepted when its file is a *.pt or unnamed, any key whose file is *ecm.pt too."""
+        """The manifest key of an ECM tensor listed among a model's plain artifacts, or None. File names
+        decide: if any name the metadata reveals (file_name, or the url / storage path when file_name is
+        absent) is a *.json file (ecm.json, the settings record), the entry is never an ECM, even under the
+        key "ecm". The key "ecm" is accepted when its file is a *.pt or carries no name at all; any key whose
+        file is *ecm.pt is accepted too."""
         for name, meta in (arts or {}).items():
-            fname = pathlib.PurePosixPath(str((meta or {}).get("file_name") or "") if isinstance(meta, dict) else "").name
-            lower = fname.lower()
-            if lower.endswith(".json"):
+            fnames = [n.lower() for n in TrustedAgent._artifact_file_names(meta)]
+            if any(n.endswith(".json") for n in fnames):
                 continue
-            if lower.endswith("ecm.pt") or (name == "ecm" and (not fname or lower.endswith(".pt"))):
+            if any(n.endswith("ecm.pt") for n in fnames) or (
+                    name == "ecm" and (not fnames or all(n.endswith(".pt") for n in fnames))):
                 return name
         return None
 
@@ -2884,7 +2918,7 @@ class TrustedAgent:
             self._signed_urls_cache = self._fetch_signed_artifact_urls(mid, entry)
 
             downloaded: Dict[str, str] = self._prepare_artifacts_parallel(mid, arts, model_dir)
-            local_paths: Dict[str, Any] = dict(downloaded)
+            local_paths: Dict[str, Any] = self._artifact_runtime_paths(downloaded)
 
             # ✅ Handle ECM securely (via SIEManager)
             if "cipher_ecm_uri" in entry:
