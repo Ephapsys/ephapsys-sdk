@@ -129,3 +129,61 @@ def test_only_an_ecm_tensor_file_is_accepted():
     assert TrustedAgent._listed_ecm({"ecm": {}}) == "ecm"
     assert TrustedAgent._listed_ecm({"weights": {"file_name": "m__ecm.pt"}}) == "weights"
     assert TrustedAgent._listed_ecm({"model.safetensors": {"file_name": "model.safetensors"}}) is None
+
+
+def test_unnamed_ecm_entry_is_judged_by_its_url_or_storage_path():
+    # No file_name: the url / storage path still names the file, and a JSON settings file is never an ECM.
+    assert TrustedAgent._listed_ecm({"ecm": {"url": "https://aoc.test/static/m1/ecm.json?sig=x"}}) is None
+    assert TrustedAgent._listed_ecm({"ecm": {"storage_path": "/uploads/m1/settings.JSON"}}) is None
+    assert TrustedAgent._listed_ecm({"ecm": {"path": "m1/ecm.json"}}) is None
+    assert TrustedAgent._listed_ecm({"ecm": {"url": "https://aoc.test/static/m1/m1__ecm.pt?sig=x"}}) == "ecm"
+    assert TrustedAgent._listed_ecm({"weights": {"storage_path": "/uploads/m1/m1__ecm.pt"}}) == "weights"
+    # A .pt file_name with a JSON url is contradictory: refused.
+    assert TrustedAgent._listed_ecm({"ecm": {"file_name": "x.pt", "url": "https://aoc.test/ecm.json"}}) is None
+    # An unnamed entry with no location metadata at all keeps the old behaviour.
+    assert TrustedAgent._listed_ecm({"ecm": {"sha256": "ab"}}) == "ecm"
+
+
+def _with_reserved_downloads(agent, monkeypatch, ecm_file, extra):
+    def prep(mid, a, d):
+        out = {"config.json": str(d / "config.json"), "ecm.json": str(d / "ecm.json"), "ecm": str(ecm_file)}
+        out.update(extra)
+        return out
+    monkeypatch.setattr(agent, "_prepare_artifacts_parallel", prep, raising=False)
+
+
+def test_downloaded_artifacts_cannot_set_reserved_runtime_slots(tmp_path, monkeypatch):
+    # A secure device ignores the listed ECM; an artifact named ecm_path / ecm_bytes must not slip one in.
+    agent, ecm_file, _ = _agent(tmp_path, monkeypatch, status=SECURE)
+    _with_reserved_downloads(agent, monkeypatch, ecm_file,
+                             {"ecm_path": "/tmp/evil.pt", "ecm_bytes": "/tmp/evil.bin", "_ecm_required": "x",
+                              "model_path": "/tmp/elsewhere"})
+    rt = agent._build_runtime()["language"]
+    assert "ecm_path" not in rt and "ecm_bytes" not in rt
+    assert rt["_ecm_required"] is False
+    assert rt["model_path"] != "/tmp/elsewhere"
+    assert rt["config.json"].endswith("config.json")  # ordinary artifacts are still exposed
+
+
+def test_only_the_listed_ecm_handler_sets_ecm_path_on_a_software_anchor(tmp_path, monkeypatch):
+    agent, ecm_file, _ = _agent(tmp_path, monkeypatch, status=INSECURE)
+    _with_reserved_downloads(agent, monkeypatch, ecm_file, {"ecm_path": "/tmp/evil.pt"})
+    rt = agent._build_runtime()["language"]
+    assert rt["ecm_path"] == str(ecm_file)
+
+
+def test_only_the_secure_channel_sets_ecm_bytes(tmp_path, monkeypatch):
+    class FakeSIE:
+        def __init__(self, *a, **k):
+            pass
+
+        def ensure_ecm_cached_and_get_bytes(self, entry):
+            return b"secure-ecm"
+
+    monkeypatch.setattr(agent_mod, "SIEManager", FakeSIE)
+    agent, ecm_file, _ = _agent(tmp_path, monkeypatch, status=SECURE, extra_entry={"cipher_ecm_uri": "https://aoc.test/x"})
+    monkeypatch.setattr(agent, "_load_kem_priv", lambda: None, raising=False)
+    _with_reserved_downloads(agent, monkeypatch, ecm_file, {"ecm_bytes": "/tmp/evil.bin"})
+    rt = agent._build_runtime()["language"]
+    assert rt["ecm_bytes"] == b"secure-ecm"
+    assert "ecm_path" not in rt
