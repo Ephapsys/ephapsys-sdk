@@ -494,6 +494,79 @@ def _parse_no_repeat_ngram_size(value: Any) -> int:
     return value
 
 
+
+class InsufficientDiskSpace(RuntimeError):
+    """An artifact download would not fit on the disk; nothing was written."""
+
+
+def _min_free_bytes() -> int:
+    try:
+        return max(0, int(os.getenv("AOC_DOWNLOAD_MIN_FREE_MB", "256"))) * 1024 * 1024
+    except ValueError:
+        return 256 * 1024 * 1024
+
+
+def _check_free_space(dst: pathlib.Path, total: int) -> None:
+    """Raise InsufficientDiskSpace when `total` bytes plus AOC_DOWNLOAD_MIN_FREE_MB (default 256)
+    do not fit in the free space of dst's filesystem. An unknown size (0) is not checked."""
+    if total <= 0:
+        return
+    try:
+        free = shutil.disk_usage(str(dst.parent)).free
+    except OSError:
+        return
+    need = total + _min_free_bytes()
+    if free < need:
+        raise InsufficientDiskSpace(
+            f"{dst.name} needs {total / 2**20:.0f} MiB plus {_min_free_bytes() / 2**20:.0f} MiB reserve, "
+            f"but only {free / 2**20:.0f} MiB is free in {dst.parent}"
+        )
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _remove_stale_partial_downloads(dst: pathlib.Path) -> None:
+    """Delete temp files of earlier downloads of dst whose process is gone.
+
+    Temp files are named <file>.<pid>.<thread>.part. One of this process, or of a process
+    still running, may be a download in flight and is kept. The unnamed <file>.part of older SDKs
+    is removed once it has not changed for 10 minutes."""
+    try:
+        cands = list(dst.parent.glob(f"{glob.escape(dst.name)}.*part"))
+    except OSError:
+        return
+    me = os.getpid()
+    for p in cands:
+        rest = p.name[len(dst.name):]
+        m = re.fullmatch(r"\.(\d+)\.(\d+)\.part", rest)
+        try:
+            if m:
+                pid = int(m.group(1))
+                if pid == me or _pid_alive(pid):
+                    continue
+            elif rest == ".part":
+                if time.time() - p.stat().st_mtime < 600:
+                    continue
+            else:
+                continue
+            size = p.stat().st_size
+            p.unlink()
+            logger.warning("[SDK][Download] Removed stale partial download %s (%.1f MiB)", p.name, size / 2**20)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning("[SDK][Download] Could not remove stale partial download %s: %s", p.name, exc)
+
 class TrustedAgent:
     """
     Talks to backend for agent status/certs,
@@ -2245,6 +2318,10 @@ class TrustedAgent:
         chunk_size = max(8 * 1024, int(os.getenv("AOC_DOWNLOAD_CHUNK_KB", "256")) * 1024)
         show_builtin_progress = progress_cb is None and os.getenv("AOC_DOWNLOAD_PROGRESS", "1") != "0"
 
+        # A process killed mid-download (service restart, OOM, reboot) leaves its temp file
+        # behind; on a small disk every later attempt then costs another partial copy.
+        _remove_stale_partial_downloads(dst)
+
         last_exc: Optional[Exception] = None
         for attempt in range(1, retries + 1):
             started = time.time()
@@ -2257,6 +2334,9 @@ class TrustedAgent:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp, open(tmp, "wb") as f:
                     cl = resp.headers.get("Content-Length")
                     total = int(cl) if cl and cl.isdigit() else 0
+                    # Refuse before writing: a download that cannot fit fills the disk, fails,
+                    # and leaves the device unable to install anything else.
+                    _check_free_space(dst, total)
                     while True:
                         chunk = resp.read(chunk_size)
                         if not chunk:
@@ -2290,6 +2370,8 @@ class TrustedAgent:
                     pass
                 if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 404):
                     break
+                if isinstance(exc, InsufficientDiskSpace):
+                    raise
                 if attempt >= retries:
                     break
                 backoff = min(5.0, 0.5 * (2 ** (attempt - 1)))
