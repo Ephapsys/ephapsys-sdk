@@ -584,9 +584,17 @@ class _LockedTemp:
             # Another process holds the lock on the file we just created: leave it to that process.
         raise RuntimeError(f"Could not create a locked temp file for {self.dst.name}")
 
-    def __exit__(self, *exc):
+    def __exit__(self, exc_type, exc, tb):
         if self.file is not None:
             self.file.close()
+        if exc_type is not None and self.path is not None:
+            # Failed before the rename (e.g. the HTTP request itself): leave no empty file behind.
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
         return False
 
 

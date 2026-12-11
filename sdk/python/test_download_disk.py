@@ -293,3 +293,11 @@ def test_writer_restarts_when_cleanup_holds_the_lock_of_its_new_file(tmp_path, s
             h.close()
     assert dst.read_bytes() == BODY
     assert calls["n"] >= 2
+
+
+def test_failed_request_leaves_no_temp_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("AOC_DOWNLOAD_RETRIES", "2")
+    dst = tmp_path / "model.safetensors"
+    with pytest.raises(RuntimeError):
+        _agent()._download_http_with_retry("http://127.0.0.1:9/model.safetensors", dst)
+    assert list(tmp_path.iterdir()) == []
