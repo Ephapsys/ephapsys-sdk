@@ -550,12 +550,59 @@ def _try_lock(f) -> Optional[bool]:
         return None
 
 
+class _LockedTemp:
+    """A new temp file for dst, <file>.<random>.lpart, opened for writing and, where file
+    locking exists, locked and verified still linked at its path before anything is written.
+    A cleanup in another process may lock or unlink a new file between its creation and the
+    lock; then the file is abandoned and a fresh name is tried."""
+
+    def __init__(self, dst: pathlib.Path, attempts: int = 5):
+        self.dst, self.attempts = dst, attempts
+        self.path: Optional[pathlib.Path] = None
+        self.file = None
+        self.locked: Optional[bool] = None
+
+    def __enter__(self):
+        for _ in range(self.attempts):
+            path = self.dst.with_name(f"{self.dst.name}.{uuid.uuid4().hex}.lpart")
+            f = open(path, "xb")
+            locked = _try_lock(f)
+            if locked is None:
+                self.path, self.file, self.locked = path, f, None
+                return self
+            try:
+                linked = locked and os.path.samestat(os.fstat(f.fileno()), os.stat(path))
+            except FileNotFoundError:
+                linked = False
+            if linked:
+                self.path, self.file, self.locked = path, f, True
+                return self
+            f.close()
+            if locked:
+                # Ours and locked, but no longer at its path: a cleanup removed it.
+                continue
+            # Another process holds the lock on the file we just created: leave it to that process.
+        raise RuntimeError(f"Could not create a locked temp file for {self.dst.name}")
+
+    def __exit__(self, *exc):
+        if self.file is not None:
+            self.file.close()
+        return False
+
+
 # Temp files written by this SDK: <file>.<random>.lpart, locked (flock) by their writer from
 # creation through the rename, so another process, in any PID namespace or container that shares
 # the cache, can tell a live download from an abandoned one by trying the lock.
 _LOCKED_PART = re.compile(r"\.[0-9a-f]{32}\.lpart")
 # Temp files of earlier SDKs, written without a lock: <file>.<pid>.<thread>.part and <file>.part.
 _OLD_PART = re.compile(r"\.(\d+)\.(\d+)\.part")
+
+
+def _clean_legacy_parts() -> bool:
+    """Unlocked temp files of earlier SDKs are only removed when AOC_DOWNLOAD_CLEAN_LEGACY_PARTS=1:
+    their age cannot prove that no writer is left, so this is for a cache one service owns
+    (e.g. graham-ai on an AP), not for caches shared between containers."""
+    return os.getenv("AOC_DOWNLOAD_CLEAN_LEGACY_PARTS", "0").strip().lower() in ("1", "true", "yes")
 
 
 def _old_part_stale_after() -> float:
@@ -574,9 +621,9 @@ def _remove_stale_partial_downloads(dst: pathlib.Path) -> None:
 
     - <file>.<random>.lpart: removed when its lock can be taken, that is when its writer is gone.
       Without file locking on this platform they are left alone.
-    - <file>.<pid>.<thread>.part and <file>.part (earlier SDKs, no lock): removed only when
-      unchanged for _old_part_stale_after() and, for the first form, when the pid is not alive
-      in this PID namespace (a pid from another namespace may look dead, hence the age).
+    - <file>.<pid>.<thread>.part and <file>.part (earlier SDKs, no lock): only with
+      AOC_DOWNLOAD_CLEAN_LEGACY_PARTS=1, and then only when unchanged for _old_part_stale_after()
+      and, for the first form, when the pid is not alive in this PID namespace.
     Nothing else is touched."""
     try:
         cands = list(dst.parent.glob(f"{glob.escape(dst.name)}.*part"))
@@ -594,6 +641,8 @@ def _remove_stale_partial_downloads(dst: pathlib.Path) -> None:
             else:
                 m = _OLD_PART.fullmatch(rest)
                 if not m and rest != ".part":
+                    continue
+                if not _clean_legacy_parts():
                     continue
                 if m:
                     try:
@@ -2391,15 +2440,15 @@ class TrustedAgent:
             # A temp name per download: two downloads of the same file (two TrustedAgents of one instance,
             # or two threads) used to share `<file>.part`, and one's rename then failed with ENOENT.
             # Unique across processes and containers sharing the cache; held under a lock from
-            # creation through the rename (see _remove_stale_partial_downloads).
-            tmp = dst.with_name(f"{dst.name}.{uuid.uuid4().hex}.lpart")
+            # before the first byte through the rename (see _LockedTemp, _remove_stale_partial_downloads).
+            tmp: Optional[pathlib.Path] = None
             downloaded = 0
             check_every = _FREE_CHECK_BYTES
             next_check = check_every
             try:
                 req = urllib.request.Request(src, headers={"User-Agent": "ephapsys-sdk/1.0"})
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp, open(tmp, "wb") as f:
-                    locked = _try_lock(f)
+                with _LockedTemp(dst) as lt, urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    tmp, f, locked = lt.path, lt.file, lt.locked
                     cl = resp.headers.get("Content-Length")
                     total = int(cl) if cl and cl.isdigit() else 0
                     # Refuse before writing: a download that cannot fit fills the disk, fails,
@@ -2447,7 +2496,7 @@ class TrustedAgent:
             except Exception as exc:
                 last_exc = exc
                 try:
-                    if tmp.exists():
+                    if tmp is not None and tmp.exists():
                         tmp.unlink()
                 except Exception:
                     pass

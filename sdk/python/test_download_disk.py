@@ -100,7 +100,8 @@ def test_live_writer_in_another_process_is_never_removed(tmp_path, server):
     assert not live.exists()
 
 
-def test_old_format_part_needs_a_dead_pid_and_an_hour(tmp_path, server):
+def test_old_format_part_needs_a_dead_pid_and_an_hour(tmp_path, server, monkeypatch):
+    monkeypatch.setenv("AOC_DOWNLOAD_CLEAN_LEGACY_PARTS", "1")
     dst = tmp_path / "model.safetensors"
     old = tmp_path / f"model.safetensors.{_dead_pid()}.140000000000.part"
     old.write_bytes(b"partial")
@@ -112,7 +113,8 @@ def test_old_format_part_needs_a_dead_pid_and_an_hour(tmp_path, server):
     assert not old.exists()
 
 
-def test_old_format_part_of_a_live_pid_is_kept_however_old(tmp_path, server):
+def test_old_format_part_of_a_live_pid_is_kept_however_old(tmp_path, server, monkeypatch):
+    monkeypatch.setenv("AOC_DOWNLOAD_CLEAN_LEGACY_PARTS", "1")
     dst = tmp_path / "model.safetensors"
     live = tmp_path / f"model.safetensors.{os.getppid()}.1.part"
     live.write_bytes(b"in flight")
@@ -121,7 +123,8 @@ def test_old_format_part_of_a_live_pid_is_kept_however_old(tmp_path, server):
     assert live.exists()
 
 
-def test_legacy_part_of_unknown_owner_is_removed_only_after_an_hour(tmp_path, server):
+def test_legacy_part_of_unknown_owner_is_removed_only_after_an_hour(tmp_path, server, monkeypatch):
+    monkeypatch.setenv("AOC_DOWNLOAD_CLEAN_LEGACY_PARTS", "1")
     dst = tmp_path / "model.safetensors"
     legacy = tmp_path / "model.safetensors.part"
     legacy.write_bytes(b"old")
@@ -133,7 +136,8 @@ def test_legacy_part_of_unknown_owner_is_removed_only_after_an_hour(tmp_path, se
     assert not legacy.exists()
 
 
-def test_malformed_pid_does_not_break_the_download(tmp_path, server):
+def test_malformed_pid_does_not_break_the_download(tmp_path, server, monkeypatch):
+    monkeypatch.setenv("AOC_DOWNLOAD_CLEAN_LEGACY_PARTS", "1")
     dst = tmp_path / "model.safetensors"
     odd = tmp_path / f"model.safetensors.{'9' * 40}.1.part"
     odd.write_bytes(b"x")
@@ -219,7 +223,7 @@ def test_disk_full_while_writing_is_not_retried(tmp_path, server, monkeypatch):
 
     def fake_open(path, mode="r", *a, **k):
         f = real_open(path, mode, *a, **k)
-        return _Full(f) if str(path).endswith(".lpart") and "w" in mode else f
+        return _Full(f) if str(path).endswith(".lpart") and ("w" in mode or "x" in mode) else f
 
     monkeypatch.setattr(builtins, "open", fake_open)
     with pytest.raises(InsufficientDiskSpace, match="no space left"):
@@ -234,3 +238,58 @@ def test_enough_space_downloads(tmp_path, server, monkeypatch):
     dst = tmp_path / "model.safetensors"
     _agent()._download_http_with_retry(server, dst)
     assert dst.read_bytes() == BODY
+
+
+def test_legacy_parts_are_kept_unless_opted_in(tmp_path, server):
+    dst = tmp_path / "model.safetensors"
+    olds = [tmp_path / "model.safetensors.part",
+            tmp_path / f"model.safetensors.{_dead_pid()}.1.part"]
+    for o in olds:
+        o.write_bytes(b"old")
+        _age(o, 86400)
+    _agent()._download_http_with_retry(server, dst)
+    assert all(o.exists() for o in olds)
+
+
+def test_writer_restarts_when_cleanup_unlinked_its_new_file(tmp_path, server, monkeypatch):
+    # A cleanup elsewhere locked and removed the new file before the writer took its lock.
+    real = agent_mod._try_lock
+    calls = {"n": 0}
+
+    def racing_lock(f):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            os.unlink(f.name)
+        return real(f)
+
+    monkeypatch.setattr(agent_mod, "_try_lock", racing_lock)
+    dst = tmp_path / "model.safetensors"
+    _agent()._download_http_with_retry(server, dst)
+    assert dst.read_bytes() == BODY
+    assert calls["n"] >= 2
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["model.safetensors"]
+
+
+def test_writer_restarts_when_cleanup_holds_the_lock_of_its_new_file(tmp_path, server, monkeypatch):
+    # A cleanup elsewhere took the lock on the new file first: the writer leaves that file alone.
+    real = agent_mod._try_lock
+    calls = {"n": 0}
+    held = []
+
+    def racing_lock(f):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            other = open(f.name, "rb")
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX)
+            held.append(other)
+        return real(f)
+
+    monkeypatch.setattr(agent_mod, "_try_lock", racing_lock)
+    dst = tmp_path / "model.safetensors"
+    try:
+        _agent()._download_http_with_retry(server, dst)
+    finally:
+        for h in held:
+            h.close()
+    assert dst.read_bytes() == BODY
+    assert calls["n"] >= 2
