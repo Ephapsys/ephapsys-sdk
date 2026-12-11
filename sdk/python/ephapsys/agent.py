@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-import os, json, pathlib, hashlib, shutil, base64, time, subprocess, sys, platform, io, warnings, re, shlex, glob
+import os, json, pathlib, hashlib, shutil, base64, time, subprocess, sys, platform, io, warnings, re, shlex, glob, errno, uuid
 import concurrent.futures, threading
 from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from typing import Dict, Any, List, Tuple, Optional, Callable, Set, Union
@@ -492,6 +492,199 @@ def _parse_no_repeat_ngram_size(value: Any) -> int:
     if value < 0:
         raise ValueError(f"no_repeat_ngram_size must be >= 0, got {value!r}")
     return value
+
+
+
+class InsufficientDiskSpace(RuntimeError):
+    """An artifact download would not fit on the disk; nothing was written."""
+
+
+def _min_free_bytes() -> int:
+    try:
+        return max(0, int(os.getenv("AOC_DOWNLOAD_MIN_FREE_MB", "256"))) * 1024 * 1024
+    except ValueError:
+        return 256 * 1024 * 1024
+
+
+def _check_free_space(dst: pathlib.Path, total: int) -> None:
+    """Raise InsufficientDiskSpace when `total` bytes plus AOC_DOWNLOAD_MIN_FREE_MB (default 256)
+    do not fit in the free space of dst's filesystem. An unknown size (0) is not checked."""
+    if total <= 0:
+        return
+    try:
+        free = shutil.disk_usage(str(dst.parent)).free
+    except OSError:
+        return
+    need = total + _min_free_bytes()
+    if free < need:
+        raise InsufficientDiskSpace(
+            f"{dst.name} needs {total / 2**20:.0f} MiB plus {_min_free_bytes() / 2**20:.0f} MiB reserve, "
+            f"but only {free / 2**20:.0f} MiB is free in {dst.parent}"
+        )
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether pid is a live process in this PID namespace. Unknown or malformed: True."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError, ValueError):
+        return True
+    return True
+
+
+def _try_lock(f) -> Optional[bool]:
+    """Take an exclusive, non-blocking advisory lock on an open file.
+    True: locked. False: another open file description holds it. None: no locking here."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    except OSError:
+        return None
+
+
+class _LockedTemp:
+    """A new temp file for dst, <file>.<random>.lpart, opened for writing and, where file
+    locking exists, locked and verified still linked at its path before anything is written.
+    A cleanup in another process may lock or unlink a new file between its creation and the
+    lock; then the file is abandoned and a fresh name is tried."""
+
+    def __init__(self, dst: pathlib.Path, attempts: int = 5):
+        self.dst, self.attempts = dst, attempts
+        self.path: Optional[pathlib.Path] = None
+        self.file = None
+        self.locked: Optional[bool] = None
+
+    def __enter__(self):
+        for _ in range(self.attempts):
+            path = self.dst.with_name(f"{self.dst.name}.{uuid.uuid4().hex}.lpart")
+            f = open(path, "xb")
+            locked = _try_lock(f)
+            if locked is None:
+                self.path, self.file, self.locked = path, f, None
+                return self
+            try:
+                linked = locked and os.path.samestat(os.fstat(f.fileno()), os.stat(path))
+            except FileNotFoundError:
+                linked = False
+            if linked:
+                self.path, self.file, self.locked = path, f, True
+                return self
+            f.close()
+            if locked:
+                # Ours and locked, but no longer at its path: a cleanup removed it.
+                continue
+            # Another process holds the lock on the file we just created: leave it to that process.
+        raise RuntimeError(f"Could not create a locked temp file for {self.dst.name}")
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.file is not None:
+            self.file.close()
+        if exc_type is not None and self.path is not None:
+            # Failed before the rename (e.g. the HTTP request itself): leave no empty file behind.
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        return False
+
+
+# Temp files written by this SDK: <file>.<random>.lpart, locked (flock) by their writer from
+# creation through the rename, so another process, in any PID namespace or container that shares
+# the cache, can tell a live download from an abandoned one by trying the lock.
+_LOCKED_PART = re.compile(r"\.[0-9a-f]{32}\.lpart")
+# Temp files of earlier SDKs, written without a lock: <file>.<pid>.<thread>.part and <file>.part.
+_OLD_PART = re.compile(r"\.(\d+)\.(\d+)\.part")
+
+
+def _clean_legacy_parts() -> bool:
+    """Unlocked temp files of earlier SDKs are only removed when AOC_DOWNLOAD_CLEAN_LEGACY_PARTS=1:
+    their age cannot prove that no writer is left, so this is for a cache one service owns
+    (e.g. graham-ai on an AP), not for caches shared between containers."""
+    return os.getenv("AOC_DOWNLOAD_CLEAN_LEGACY_PARTS", "0").strip().lower() in ("1", "true", "yes")
+
+
+def _old_part_stale_after() -> float:
+    """An unlocked temp file of an earlier SDK counts as abandoned only after this long unchanged:
+    one hour, and at least ten read timeouts (AOC_DOWNLOAD_TIMEOUT), longer than any of those SDKs
+    keeps a download open without writing to it."""
+    try:
+        timeout_s = float(os.getenv("AOC_DOWNLOAD_TIMEOUT", "60"))
+    except ValueError:
+        timeout_s = 60.0
+    return max(3600.0, 10.0 * timeout_s)
+
+
+def _remove_stale_partial_downloads(dst: pathlib.Path) -> None:
+    """Delete temp files of earlier downloads of dst that no writer holds any more.
+
+    - <file>.<random>.lpart: removed when its lock can be taken, that is when its writer is gone.
+      Without file locking on this platform they are left alone.
+    - <file>.<pid>.<thread>.part and <file>.part (earlier SDKs, no lock): only with
+      AOC_DOWNLOAD_CLEAN_LEGACY_PARTS=1, and then only when unchanged for _old_part_stale_after()
+      and, for the first form, when the pid is not alive in this PID namespace.
+    Nothing else is touched."""
+    try:
+        cands = list(dst.parent.glob(f"{glob.escape(dst.name)}.*part"))
+    except OSError:
+        return
+    for p in cands:
+        rest = p.name[len(dst.name):]
+        try:
+            if _LOCKED_PART.fullmatch(rest):
+                with open(p, "rb") as f:
+                    if _try_lock(f) is not True:
+                        continue
+                    size = os.fstat(f.fileno()).st_size
+                    p.unlink()
+            else:
+                m = _OLD_PART.fullmatch(rest)
+                if not m and rest != ".part":
+                    continue
+                if not _clean_legacy_parts():
+                    continue
+                if m:
+                    try:
+                        pid = int(m.group(1))
+                    except (ValueError, OverflowError):
+                        continue
+                    if pid == os.getpid() or _pid_alive(pid):
+                        continue
+                st = p.stat()
+                if time.time() - st.st_mtime < _old_part_stale_after():
+                    continue
+                size = st.st_size
+                p.unlink()
+            logger.warning("[SDK][Download] Removed stale partial download %s (%.1f MiB)", p.name, size / 2**20)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning("[SDK][Download] Could not remove stale partial download %s: %s", p.name, exc)
+
+
+# How often (bytes written) a download re-checks the free space against the reserve.
+_FREE_CHECK_BYTES = 64 * 1024 * 1024
+
+
+def _below_reserve(dst: pathlib.Path) -> Optional[int]:
+    """Free bytes on dst's filesystem when they have fallen below AOC_DOWNLOAD_MIN_FREE_MB, else None."""
+    reserve = _min_free_bytes()
+    if reserve <= 0:
+        return None
+    try:
+        free = shutil.disk_usage(str(dst.parent)).free
+    except OSError:
+        return None
+    return free if free < reserve else None
 
 
 class TrustedAgent:
@@ -2245,24 +2438,46 @@ class TrustedAgent:
         chunk_size = max(8 * 1024, int(os.getenv("AOC_DOWNLOAD_CHUNK_KB", "256")) * 1024)
         show_builtin_progress = progress_cb is None and os.getenv("AOC_DOWNLOAD_PROGRESS", "1") != "0"
 
+        # A process killed mid-download (service restart, OOM, reboot) leaves its temp file
+        # behind; on a small disk every later attempt then costs another partial copy.
+        _remove_stale_partial_downloads(dst)
+
         last_exc: Optional[Exception] = None
         for attempt in range(1, retries + 1):
             started = time.time()
             # A temp name per download: two downloads of the same file (two TrustedAgents of one instance,
             # or two threads) used to share `<file>.part`, and one's rename then failed with ENOENT.
-            tmp = dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.part")
+            # Unique across processes and containers sharing the cache; held under a lock from
+            # before the first byte through the rename (see _LockedTemp, _remove_stale_partial_downloads).
+            tmp: Optional[pathlib.Path] = None
             downloaded = 0
+            check_every = _FREE_CHECK_BYTES
+            next_check = check_every
             try:
                 req = urllib.request.Request(src, headers={"User-Agent": "ephapsys-sdk/1.0"})
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp, open(tmp, "wb") as f:
+                with _LockedTemp(dst) as lt, urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    tmp, f, locked = lt.path, lt.file, lt.locked
                     cl = resp.headers.get("Content-Length")
                     total = int(cl) if cl and cl.isdigit() else 0
+                    # Refuse before writing: a download that cannot fit fills the disk, fails,
+                    # and leaves the device unable to install anything else.
+                    _check_free_space(dst, total)
                     while True:
                         chunk = resp.read(chunk_size)
                         if not chunk:
                             break
                         f.write(chunk)
                         downloaded += len(chunk)
+                        if downloaded >= next_check:
+                            # Parallel downloads and unknown sizes are only caught while writing:
+                            # stop before the reserve is gone.
+                            next_check = downloaded + check_every
+                            low = _below_reserve(dst)
+                            if low is not None:
+                                raise InsufficientDiskSpace(
+                                    f"{dst.name}: free space fell to {low / 2**20:.0f} MiB, below the "
+                                    f"{_min_free_bytes() / 2**20:.0f} MiB reserve, after {downloaded / 2**20:.0f} MiB"
+                                )
                         if progress_cb:
                             progress_cb(dst.name, downloaded, total)
                         elif show_builtin_progress and total > 0 and downloaded % (5 * 1024 * 1024) < chunk_size:
@@ -2271,8 +2486,13 @@ class TrustedAgent:
                             pct = (downloaded * 100.0) / total
                             if sys.stdout.isatty():
                                 print(f"\r\033[2K[SDK][Download] {dst.name}: {pct:.1f}% ({mbps:.2f} MiB/s)", end="", flush=True)
+                    f.flush()
+                    if locked:
+                        # Renamed while still locked, so no cleanup can take it in between.
+                        os.replace(tmp, dst)
 
-                os.replace(tmp, dst)
+                if not locked:
+                    os.replace(tmp, dst)
                 elapsed = max(0.001, time.time() - started)
                 mbps = (downloaded / (1024 * 1024)) / elapsed
                 if show_builtin_progress and sys.stdout.isatty():
@@ -2284,12 +2504,16 @@ class TrustedAgent:
             except Exception as exc:
                 last_exc = exc
                 try:
-                    if tmp.exists():
+                    if tmp is not None and tmp.exists():
                         tmp.unlink()
                 except Exception:
                     pass
                 if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 404):
                     break
+                if isinstance(exc, InsufficientDiskSpace):
+                    raise
+                if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                    raise InsufficientDiskSpace(f"{dst.name}: no space left in {dst.parent}") from exc
                 if attempt >= retries:
                     break
                 backoff = min(5.0, 0.5 * (2 ** (attempt - 1)))
